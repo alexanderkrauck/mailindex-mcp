@@ -428,7 +428,7 @@ class SMTPClient:
             " ".join(search_criteria),
         )
 
-        message_sizes = await self._fetch_message_sizes(message_ids)
+        message_sizes, message_uids = await self._fetch_message_metadata(message_ids)
         from src.config import settings
 
         batch = []
@@ -446,12 +446,20 @@ class SMTPClient:
                 # destroyed the unread state of 47,410 messages across four accounts
                 # before anyone noticed, because every new message lost it within
                 # about thirty seconds of arriving.
+                #
+                # No RFC822.SIZE either: the sizes come from the metadata pass
+                # above. Zoho answered (UID FLAGS RFC822.SIZE BODY.PEEK[]) for
+                # recent messages with OK and no data at all, while it served the
+                # same request without the size (2 Dec 2026), and the first new
+                # mail stopped the whole account.
                 fetch_items = (
-                    "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])"
-                    if headers_only
-                    else "(UID FLAGS RFC822.SIZE BODY.PEEK[])"
+                    "(UID FLAGS BODY.PEEK[HEADER])" if headers_only else "(UID FLAGS BODY.PEEK[])"
                 )
                 fetch_response = await self.client.fetch(msg_id, fetch_items)
+                if fetch_response.result == "OK" and not self._payload_lines(fetch_response.lines):
+                    fetch_response = await self._fetch_again(
+                        msg_id, message_uids.get(msg_id), fetch_items, folder
+                    )
                 if fetch_response.result == "OK":
                     raw_email = self._extract_raw_email(fetch_response.lines)
                     message_uid = self._extract_message_uid(fetch_response.lines)
@@ -518,9 +526,15 @@ class SMTPClient:
         else:
             self._folder_backfill_complete[folder] = False
 
-    async def _fetch_message_sizes(self, message_ids: List[str]) -> Dict[str, int]:
-        """Fetch RFC822 sizes in bounded metadata-only commands."""
-        sizes = {}
+    async def _fetch_message_metadata(
+        self, message_ids: List[str]
+    ) -> tuple[Dict[str, int], Dict[str, int]]:
+        """Fetch RFC822 sizes and UIDs in bounded metadata-only commands.
+
+        Returns (sizes, uids), both keyed by sequence number.
+        """
+        sizes: Dict[str, int] = {}
+        uids: Dict[str, int] = {}
         for offset in range(0, len(message_ids), self.METADATA_BATCH_SIZE):
             chunk = message_ids[offset : offset + self.METADATA_BATCH_SIZE]
             sequence_set = ",".join(chunk)
@@ -533,12 +547,35 @@ class SMTPClient:
                 if not isinstance(line, bytes):
                     continue
                 sequence_match = re.match(rb"^(\d+)\s+FETCH\b", line)
+                if not sequence_match:
+                    continue
+                sequence = sequence_match.group(1).decode("ascii")
                 size_match = re.search(rb"\bRFC822\.SIZE\s+(\d+)\b", line)
-                if sequence_match and size_match:
-                    sizes[sequence_match.group(1).decode("ascii")] = int(
-                        size_match.group(1)
-                    )
-        return sizes
+                if size_match:
+                    sizes[sequence] = int(size_match.group(1))
+                uid_match = re.search(rb"\bUID\s+(\d+)\b", line)
+                if uid_match:
+                    uids[sequence] = int(uid_match.group(1))
+        return sizes, uids
+
+    async def _fetch_again(self, msg_id: str, uid: int | None, fetch_items: str, folder: str):
+        """Ask once more for a message the server answered with OK and no data.
+
+        That answer says nothing about the message itself: Zoho gave it for
+        messages it served in full moments later. So ask again, by UID when the
+        metadata pass learned it, before failing the run. A second empty answer
+        still fails it: the sync never skips a message it could not read.
+        """
+        logger.warning(
+            "%s answered FETCH %s in %s with no data; asking once more%s",
+            self.config.name,
+            msg_id,
+            folder,
+            f" by UID {uid}" if uid is not None else "",
+        )
+        if uid is not None:
+            return await self.client.uid("FETCH", str(uid), fetch_items)
+        return await self.client.fetch(msg_id, fetch_items)
 
     @staticmethod
     def _format_imap_date(value: datetime) -> str:
@@ -593,14 +630,19 @@ class SMTPClient:
         return None
 
     @staticmethod
-    def _extract_raw_email(lines) -> bytes:
-        candidates = [
+    def _payload_lines(lines) -> list[bytes]:
+        """The lines of a FETCH answer that can hold the message."""
+        return [
             bytes(line)
             for line in lines
             if isinstance(line, (bytes, bytearray))
             and not re.match(rb"^\d+\s+\(", bytes(line))
             and bytes(line) not in {b")", b"", b"Success"}
         ]
+
+    @staticmethod
+    def _extract_raw_email(lines) -> bytes:
+        candidates = SMTPClient._payload_lines(lines)
         if not candidates:
             raise RuntimeError("IMAP FETCH returned no RFC822 payload")
         return max(candidates, key=len)

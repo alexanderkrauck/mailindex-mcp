@@ -420,7 +420,7 @@ async def test_oversized_message_fetches_headers_only(
     assert message["attachment_count"] == 0
     assert smtp_client.client.fetch.await_args_list[1].args == (
         "7",
-        "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])",
+        "(UID FLAGS BODY.PEEK[HEADER])",
     )
 
 
@@ -437,3 +437,103 @@ async def test_login_failure_uses_response_lines(mock_smtp_config):
         assert await smtp_client.connect() is False
 
     imap_client.logout.assert_awaited_once()
+
+
+# What Zoho answered on 2 Dec 2026 for (UID FLAGS RFC822.SIZE BODY.PEEK[]) on recent
+# messages: OK, and no data at all.
+EMPTY = SimpleNamespace(result="OK", lines=[b"Success"])
+
+
+def _inbox_with_one_message(smtp_client):
+    smtp_client.client = AsyncMock()
+    smtp_client.client.select.return_value = SimpleNamespace(
+        result="OK",
+        lines=[b"* OK [UIDVALIDITY 123] UIDs valid", b"* OK [UIDNEXT 43] Predicted next UID"],
+    )
+    smtp_client.client.search.return_value = SimpleNamespace(result="OK", lines=[b"7"])
+
+
+def _message(raw):
+    return SimpleNamespace(
+        result="OK",
+        lines=[b"7 FETCH (UID 42 FLAGS (\\Seen) BODY[] {100}", raw, b")", b"Success"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_message_is_fetched_without_its_size(mock_smtp_config, sample_raw_email):
+    """The size comes from the metadata pass; asking for it with the body made Zoho answer nothing."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (UID 42 RFC822.SIZE 100)"]),
+        _message(sample_raw_email),
+    ]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert batches[0][0]["subject"] == "Test Email"
+    assert batches[0][0]["provider_size"] == 100
+    assert smtp_client.client.fetch.await_args_list[1].args == ("7", "(UID FLAGS BODY.PEEK[])")
+    smtp_client.client.uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_empty_answer_is_asked_again_by_uid(mock_smtp_config, sample_raw_email):
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (UID 42 RFC822.SIZE 100)"]),
+        EMPTY,
+    ]
+    smtp_client.client.uid.return_value = _message(sample_raw_email)
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    smtp_client.client.uid.assert_awaited_once_with("FETCH", "42", "(UID FLAGS BODY.PEEK[])")
+    assert smtp_client._last_uids["INBOX"] == 42
+
+
+@pytest.mark.asyncio
+async def test_an_empty_answer_without_a_known_uid_is_asked_again_by_position(mock_smtp_config, sample_raw_email):
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (RFC822.SIZE 100)"]),  # no UID reported
+        EMPTY,
+        _message(sample_raw_email),
+    ]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    assert smtp_client.client.fetch.await_args_list[2].args == ("7", "(UID FLAGS BODY.PEEK[])")
+    smtp_client.client.uid.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_second_empty_answer_still_fails_the_run(mock_smtp_config):
+    """The sync never skips a message it could not read: the checkpoint stays put."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    smtp_client._last_uids["INBOX"] = 41
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (UID 42 RFC822.SIZE 100)"]),
+        EMPTY,
+    ]
+    smtp_client.client.uid.return_value = EMPTY
+
+    with pytest.raises(RuntimeError, match="no RFC822 payload"):
+        [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    smtp_client.client.uid.assert_awaited_once()
+    assert smtp_client._last_uids["INBOX"] == 41
