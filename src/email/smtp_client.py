@@ -229,6 +229,12 @@ class SMTPClient:
     # three requests in all, then the run fails.
     EMPTY_ANSWER_PAUSES_SECONDS = (2.0, 5.0)
     _pause = staticmethod(asyncio.sleep)
+    # How a FETCH answer announces the message data it carries: BODY[] or
+    # BODY[HEADER] as asked (RFC822 from servers that answer in the older
+    # form), then the literal's length, which ends the line exactly as aioimaplib
+    # expects a literal. Literal data arrives as bytearray, so only protocol
+    # lines (bytes) are searched.
+    _BODY_LITERAL = re.compile(rb"(?:BODY\[(?:HEADER)?\](?:<\d+>)?|RFC822)\s*\{\d+\}$")
 
     async def fetch_new_emails(self, limit: Optional[int] = None, since: Optional[datetime] = None):
         """Fetch new emails from all folders, yielding batches of BATCH_SIZE.
@@ -589,16 +595,19 @@ class SMTPClient:
         """Why an OK answer to a message FETCH is not that message, or None.
 
         A non-OK answer is left to the caller, which fails the run as before.
-        An OK answer must carry message data and, when the metadata pass
-        learned the UID at this position, that UID: every server returns the UID
-        it is asked for. Without this, an empty answer worded the way Exchange
-        or Dovecot end a FETCH ("FETCH completed.") passed for the message
-        itself and was indexed in its place.
+        An OK answer must carry the message itself, announced as a literal
+        (BODY[] {n} or BODY[HEADER] {n}), and, when the metadata pass learned
+        the UID at this position, that UID: every server returns the UID it is
+        asked for. Without this, an empty answer worded the way Exchange or
+        Dovecot end a FETCH ("FETCH completed.") or one with only UID and FLAGS
+        passed for the message and was indexed in its place.
         """
         if response.result != "OK":
             return None
         if not cls._payload_lines(response.lines):
             return "no RFC822 payload"
+        if not any(isinstance(line, bytes) and cls._BODY_LITERAL.search(line) for line in response.lines):
+            return "no message data"
         if expected_uid is not None:
             uid = cls._extract_message_uid(response.lines)
             if uid is None:

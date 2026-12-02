@@ -591,3 +591,38 @@ async def test_without_a_known_uid_an_answer_is_taken_as_before(mock_smtp_config
 
     assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
     assert smtp_client.client.fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_an_answer_without_the_message_is_asked_again(mock_smtp_config, sample_raw_email):
+    """UID and FLAGS alone are not the message: indexing them would skip the real one."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        _metadata(),
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (UID 42 FLAGS (\\Seen))", b"Success"]),
+        _message(sample_raw_email),
+    ]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    smtp_client._pause.assert_awaited_once_with(2.0)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_fetch_is_not_asked_again(mock_smtp_config):
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client, last_uid=41)
+    smtp_client.client.fetch.side_effect = [_metadata(), SimpleNamespace(result="NO", lines=[b"Failed"])]
+
+    with pytest.raises(RuntimeError, match="Failed to fetch message 7"):
+        [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert smtp_client.client.fetch.await_count == 2
+    smtp_client._pause.assert_not_awaited()
+    assert smtp_client._last_uids["INBOX"] == 41
