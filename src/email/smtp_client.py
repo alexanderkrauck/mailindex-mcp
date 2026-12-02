@@ -225,6 +225,16 @@ class SMTPClient:
     # commits a yielded batch. Keep only one message in flight per mailbox.
     BATCH_SIZE = 1
     METADATA_BATCH_SIZE = 200
+    # Pauses before asking again for a message the server answered without it:
+    # three requests in all, then the run fails.
+    EMPTY_ANSWER_PAUSES_SECONDS = (2.0, 5.0)
+    _pause = staticmethod(asyncio.sleep)
+    # How a FETCH answer announces the message data it carries: BODY[] or
+    # BODY[HEADER] as asked (RFC822 from servers that answer in the older
+    # form), then the literal's length, which ends the line exactly as aioimaplib
+    # expects a literal. Literal data arrives as bytearray, so only protocol
+    # lines (bytes) are searched.
+    _BODY_LITERAL = re.compile(rb"(?:BODY\[(?:HEADER)?\](?:<\d+>)?|RFC822)\s*\{\d+\}$")
 
     async def fetch_new_emails(self, limit: Optional[int] = None, since: Optional[datetime] = None):
         """Fetch new emails from all folders, yielding batches of BATCH_SIZE.
@@ -428,7 +438,7 @@ class SMTPClient:
             " ".join(search_criteria),
         )
 
-        message_sizes = await self._fetch_message_sizes(message_ids)
+        message_sizes, message_uids = await self._fetch_message_metadata(message_ids)
         from src.config import settings
 
         batch = []
@@ -446,12 +456,42 @@ class SMTPClient:
                 # destroyed the unread state of 47,410 messages across four accounts
                 # before anyone noticed, because every new message lost it within
                 # about thirty seconds of arriving.
+                #
+                # No RFC822.SIZE either: the sizes come from the metadata pass
+                # above. Zoho answered (UID FLAGS RFC822.SIZE BODY.PEEK[]) for
+                # recent messages with OK and no data at all, while it served the
+                # same request without the size (2 Dec 2026), and the first new
+                # mail stopped the whole account.
                 fetch_items = (
-                    "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])"
-                    if headers_only
-                    else "(UID FLAGS RFC822.SIZE BODY.PEEK[])"
+                    "(UID FLAGS BODY.PEEK[HEADER])" if headers_only else "(UID FLAGS BODY.PEEK[])"
                 )
+                expected_uid = message_uids.get(msg_id)
                 fetch_response = await self.client.fetch(msg_id, fetch_items)
+                problem = self._unusable_answer(fetch_response, expected_uid)
+                for pause in self.EMPTY_ANSWER_PAUSES_SECONDS:
+                    if problem is None:
+                        break
+                    # Zoho answered OK with no data for messages it served in
+                    # full moments later, and an immediate second request was
+                    # sometimes empty too, so ask again after a pause. By
+                    # position, not by UID: during a UID command a server may
+                    # report expunges, renumbering the messages this loop still
+                    # addresses by position (RFC 3501, 7.4.1).
+                    logger.warning(
+                        "%s answered FETCH %s in %s with %s; asking again in %.0fs",
+                        self.config.name,
+                        msg_id,
+                        folder,
+                        problem,
+                        pause,
+                    )
+                    await self._pause(pause)
+                    fetch_response = await self.client.fetch(msg_id, fetch_items)
+                    problem = self._unusable_answer(fetch_response, expected_uid)
+                if problem is not None:
+                    # The sync never skips a message it could not read: fail the
+                    # run, and the checkpoint stays before this message.
+                    raise RuntimeError(f"IMAP FETCH returned {problem}")
                 if fetch_response.result == "OK":
                     raw_email = self._extract_raw_email(fetch_response.lines)
                     message_uid = self._extract_message_uid(fetch_response.lines)
@@ -518,9 +558,15 @@ class SMTPClient:
         else:
             self._folder_backfill_complete[folder] = False
 
-    async def _fetch_message_sizes(self, message_ids: List[str]) -> Dict[str, int]:
-        """Fetch RFC822 sizes in bounded metadata-only commands."""
-        sizes = {}
+    async def _fetch_message_metadata(
+        self, message_ids: List[str]
+    ) -> tuple[Dict[str, int], Dict[str, int]]:
+        """Fetch RFC822 sizes and UIDs in bounded metadata-only commands.
+
+        Returns (sizes, uids), both keyed by sequence number.
+        """
+        sizes: Dict[str, int] = {}
+        uids: Dict[str, int] = {}
         for offset in range(0, len(message_ids), self.METADATA_BATCH_SIZE):
             chunk = message_ids[offset : offset + self.METADATA_BATCH_SIZE]
             sequence_set = ",".join(chunk)
@@ -533,12 +579,42 @@ class SMTPClient:
                 if not isinstance(line, bytes):
                     continue
                 sequence_match = re.match(rb"^(\d+)\s+FETCH\b", line)
+                if not sequence_match:
+                    continue
+                sequence = sequence_match.group(1).decode("ascii")
                 size_match = re.search(rb"\bRFC822\.SIZE\s+(\d+)\b", line)
-                if sequence_match and size_match:
-                    sizes[sequence_match.group(1).decode("ascii")] = int(
-                        size_match.group(1)
-                    )
-        return sizes
+                if size_match:
+                    sizes[sequence] = int(size_match.group(1))
+                uid_match = re.search(rb"\bUID\s+(\d+)\b", line)
+                if uid_match:
+                    uids[sequence] = int(uid_match.group(1))
+        return sizes, uids
+
+    @classmethod
+    def _unusable_answer(cls, response, expected_uid: int | None) -> str | None:
+        """Why an OK answer to a message FETCH is not that message, or None.
+
+        A non-OK answer is left to the caller, which fails the run as before.
+        An OK answer must carry the message itself, announced as a literal
+        (BODY[] {n} or BODY[HEADER] {n}), and, when the metadata pass learned
+        the UID at this position, that UID: every server returns the UID it is
+        asked for. Without this, an empty answer worded the way Exchange or
+        Dovecot end a FETCH ("FETCH completed.") or one with only UID and FLAGS
+        passed for the message and was indexed in its place.
+        """
+        if response.result != "OK":
+            return None
+        if not cls._payload_lines(response.lines):
+            return "no RFC822 payload"
+        if not any(isinstance(line, bytes) and cls._BODY_LITERAL.search(line) for line in response.lines):
+            return "no message data"
+        if expected_uid is not None:
+            uid = cls._extract_message_uid(response.lines)
+            if uid is None:
+                return f"no UID where UID {expected_uid} was expected"
+            if uid != expected_uid:
+                return f"UID {uid} where UID {expected_uid} was expected"
+        return None
 
     @staticmethod
     def _format_imap_date(value: datetime) -> str:
@@ -593,14 +669,19 @@ class SMTPClient:
         return None
 
     @staticmethod
-    def _extract_raw_email(lines) -> bytes:
-        candidates = [
+    def _payload_lines(lines) -> list[bytes]:
+        """The lines of a FETCH answer that can hold the message."""
+        return [
             bytes(line)
             for line in lines
             if isinstance(line, (bytes, bytearray))
             and not re.match(rb"^\d+\s+\(", bytes(line))
             and bytes(line) not in {b")", b"", b"Success"}
         ]
+
+    @staticmethod
+    def _extract_raw_email(lines) -> bytes:
+        candidates = SMTPClient._payload_lines(lines)
         if not candidates:
             raise RuntimeError("IMAP FETCH returned no RFC822 payload")
         return max(candidates, key=len)

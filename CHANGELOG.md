@@ -2,6 +2,30 @@
 
 Notable changes. Dates are release dates; the git history is finer grained.
 
+## v0.3.4 — 2026-12-02
+
+### Zoho mailboxes synchronise again
+
+- Since 2 December, Zoho's IMAP server (`imappro.zoho.eu`) has answered many
+  requests for a whole recent message with "OK" and no data at all. Asked
+  together with the message's size, it came back empty nearly every time;
+  without the size, often but not always. The sync never skips a message it
+  could not read, so the first new mail stopped the whole account with "IMAP
+  FETCH returned no RFC822 payload", and nothing newer was indexed.
+- The sync no longer asks for the size along with each message: it already
+  reads every message's size, and now its UID, in one request per batch of up
+  to 200 messages beforehand.
+- An answer that carries no message, or not the message asked for, is asked
+  again after 2 and then 5 seconds, by the message's position in the folder (a
+  request by UID would let the server renumber the folder mid-run). A third
+  such answer still fails the run, and the folder's checkpoint stays where it
+  was.
+- An answer counts as the message only if it carries the message's content and
+  the UID that the size request reported for that position. Before, an empty
+  answer worded the way Exchange or Dovecot end a FETCH ("FETCH completed."),
+  or one with only the message's flags, passed for the message and was indexed
+  in its place.
+
 ## v0.3.3 — 2026-10-31
 
 ### Gmail throttling slows a synchronization down instead of failing it

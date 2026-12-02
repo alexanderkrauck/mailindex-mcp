@@ -420,7 +420,7 @@ async def test_oversized_message_fetches_headers_only(
     assert message["attachment_count"] == 0
     assert smtp_client.client.fetch.await_args_list[1].args == (
         "7",
-        "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])",
+        "(UID FLAGS BODY.PEEK[HEADER])",
     )
 
 
@@ -437,3 +437,192 @@ async def test_login_failure_uses_response_lines(mock_smtp_config):
         assert await smtp_client.connect() is False
 
     imap_client.logout.assert_awaited_once()
+
+
+# What Zoho answered on 2 Dec 2026 for (UID FLAGS RFC822.SIZE BODY.PEEK[]) on recent
+# messages: OK, and no data at all.
+EMPTY = SimpleNamespace(result="OK", lines=[b"Success"])
+# The same, worded the way Exchange ends a FETCH.
+EMPTY_EXCHANGE = SimpleNamespace(result="OK", lines=[b"FETCH completed."])
+
+
+def _inbox_with_one_message(smtp_client, last_uid=None):
+    smtp_client.client = AsyncMock()
+    smtp_client._pause = AsyncMock()
+    if last_uid is not None:
+        smtp_client._last_uids["INBOX"] = last_uid
+    smtp_client.client.select.return_value = SimpleNamespace(
+        result="OK",
+        lines=[b"* OK [UIDVALIDITY 123] UIDs valid", b"* OK [UIDNEXT 43] Predicted next UID"],
+    )
+    smtp_client.client.search.return_value = SimpleNamespace(result="OK", lines=[b"7"])
+
+
+def _metadata(size=100, uid=True):
+    item = b"UID 42 " if uid else b""
+    return SimpleNamespace(result="OK", lines=[b"7 FETCH (" + item + b"RFC822.SIZE %d)" % size])
+
+
+def _message(raw, uid=42, part=b"BODY[]"):
+    item = b"UID %d " % uid if uid is not None else b""
+    return SimpleNamespace(
+        result="OK",
+        lines=[b"7 FETCH (" + item + b"FLAGS (\\Seen) " + part + b" {100}", raw, b")", b"Success"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_message_is_fetched_without_its_size(mock_smtp_config, sample_raw_email):
+    """The size comes from the metadata pass; asking for it with the body made Zoho answer nothing."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [_metadata(), _message(sample_raw_email)]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert batches[0][0]["subject"] == "Test Email"
+    assert batches[0][0]["provider_size"] == 100
+    assert smtp_client.client.fetch.await_args_list[1].args == ("7", "(UID FLAGS BODY.PEEK[])")
+    assert smtp_client.client.fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty", [EMPTY, EMPTY_EXCHANGE], ids=["zoho", "exchange"])
+async def test_an_empty_answer_is_asked_again_by_position(mock_smtp_config, sample_raw_email, empty):
+    """Never by UID: during a UID command the server may renumber what the loop addresses by position."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [_metadata(), empty, _message(sample_raw_email)]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    # One message, the real one: an empty answer is not indexed in its place.
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    assert smtp_client.client.fetch.await_args_list[2].args == ("7", "(UID FLAGS BODY.PEEK[])")
+    smtp_client.client.uid.assert_not_awaited()
+    assert smtp_client._last_uids["INBOX"] == 42
+
+
+@pytest.mark.asyncio
+async def test_a_message_served_on_the_third_request_is_indexed(mock_smtp_config, sample_raw_email):
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [_metadata(), EMPTY, EMPTY, _message(sample_raw_email)]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    # Each new request after a pause: 2 s, then 5 s.
+    assert [call.args for call in smtp_client._pause.await_args_list] == [(2.0,), (5.0,)]
+
+
+@pytest.mark.asyncio
+async def test_three_empty_answers_fail_the_run(mock_smtp_config):
+    """The sync never skips a message it could not read: the checkpoint stays put."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client, last_uid=41)
+    smtp_client.client.fetch.side_effect = [_metadata(), EMPTY, EMPTY, EMPTY]
+
+    with pytest.raises(RuntimeError, match="no RFC822 payload"):
+        [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert smtp_client.client.fetch.await_count == 4
+    assert smtp_client._last_uids["INBOX"] == 41
+
+
+@pytest.mark.asyncio
+async def test_an_answer_for_another_message_fails_the_run(mock_smtp_config, sample_raw_email):
+    """Positions that no longer match the metadata pass must not index one message as another."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client, last_uid=41)
+    smtp_client.client.fetch.side_effect = [_metadata()] + [_message(sample_raw_email, uid=43)] * 3
+
+    with pytest.raises(RuntimeError, match="UID 43 where UID 42 was expected"):
+        [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert smtp_client._last_uids["INBOX"] == 41
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_message_is_asked_again_for_its_headers_only(
+    monkeypatch, mock_smtp_config, sample_raw_email
+):
+    from src.config import settings
+    from src.email.smtp_client import SMTPClient
+
+    monkeypatch.setattr(settings, "imap_max_message_size", 1_000)
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        _metadata(size=2_000),
+        EMPTY,
+        _message(sample_raw_email, part=b"BODY[HEADER]"),
+    ]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert batches[0][0]["content_state"] == "headers_only"
+    assert [call.args for call in smtp_client.client.fetch.await_args_list[1:]] == [
+        ("7", "(UID FLAGS BODY.PEEK[HEADER])"),
+        ("7", "(UID FLAGS BODY.PEEK[HEADER])"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_without_a_known_uid_an_answer_is_taken_as_before(mock_smtp_config, sample_raw_email):
+    """Only a UID the metadata pass learned is checked; otherwise the answer is used as it was."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [_metadata(uid=False), _message(sample_raw_email, uid=None)]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    assert smtp_client.client.fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_an_answer_without_the_message_is_asked_again(mock_smtp_config, sample_raw_email):
+    """UID and FLAGS alone are not the message: indexing them would skip the real one."""
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client)
+    smtp_client.client.fetch.side_effect = [
+        _metadata(),
+        SimpleNamespace(result="OK", lines=[b"7 FETCH (UID 42 FLAGS (\\Seen))", b"Success"]),
+        _message(sample_raw_email),
+    ]
+
+    batches = [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert [message["subject"] for batch in batches for message in batch] == ["Test Email"]
+    smtp_client._pause.assert_awaited_once_with(2.0)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_fetch_is_not_asked_again(mock_smtp_config):
+    from src.email.smtp_client import SMTPClient
+
+    smtp_client = SMTPClient(mock_smtp_config)
+    _inbox_with_one_message(smtp_client, last_uid=41)
+    smtp_client.client.fetch.side_effect = [_metadata(), SimpleNamespace(result="NO", lines=[b"Failed"])]
+
+    with pytest.raises(RuntimeError, match="Failed to fetch message 7"):
+        [batch async for batch in smtp_client._fetch_folder("INBOX")]
+
+    assert smtp_client.client.fetch.await_count == 2
+    smtp_client._pause.assert_not_awaited()
+    assert smtp_client._last_uids["INBOX"] == 41
