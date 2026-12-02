@@ -20,10 +20,11 @@ Notable changes. Dates are release dates; the git history is finer grained.
   request by UID would let the server renumber the folder mid-run). A third
   such answer still fails the run, and the folder's checkpoint stays where it
   was.
-- An answer counts as the message only if it carries the UID that the size
-  request reported for that position. Before, an empty answer worded the way
-  Exchange or Dovecot end a FETCH ("FETCH completed.") passed for the message
-  itself and was indexed in its place.
+- An answer counts as the message only if it carries the message's content and
+  the UID that the size request reported for that position. Before, an empty
+  answer worded the way Exchange or Dovecot end a FETCH ("FETCH completed."),
+  or one with only the message's flags, passed for the message and was indexed
+  in its place.
 
 ## v0.3.3 — 2026-10-31
 
