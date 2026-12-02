@@ -225,6 +225,10 @@ class SMTPClient:
     # commits a yielded batch. Keep only one message in flight per mailbox.
     BATCH_SIZE = 1
     METADATA_BATCH_SIZE = 200
+    # Pauses before asking again for a message the server answered without it:
+    # three requests in all, then the run fails.
+    EMPTY_ANSWER_PAUSES_SECONDS = (2.0, 5.0)
+    _pause = staticmethod(asyncio.sleep)
 
     async def fetch_new_emails(self, limit: Optional[int] = None, since: Optional[datetime] = None):
         """Fetch new emails from all folders, yielding batches of BATCH_SIZE.
@@ -455,11 +459,33 @@ class SMTPClient:
                 fetch_items = (
                     "(UID FLAGS BODY.PEEK[HEADER])" if headers_only else "(UID FLAGS BODY.PEEK[])"
                 )
+                expected_uid = message_uids.get(msg_id)
                 fetch_response = await self.client.fetch(msg_id, fetch_items)
-                if fetch_response.result == "OK" and not self._payload_lines(fetch_response.lines):
-                    fetch_response = await self._fetch_again(
-                        msg_id, message_uids.get(msg_id), fetch_items, folder
+                problem = self._unusable_answer(fetch_response, expected_uid)
+                for pause in self.EMPTY_ANSWER_PAUSES_SECONDS:
+                    if problem is None:
+                        break
+                    # Zoho answered OK with no data for messages it served in
+                    # full moments later, and an immediate second request was
+                    # sometimes empty too, so ask again after a pause. By
+                    # position, not by UID: during a UID command a server may
+                    # report expunges, renumbering the messages this loop still
+                    # addresses by position (RFC 3501, 7.4.1).
+                    logger.warning(
+                        "%s answered FETCH %s in %s with %s; asking again in %.0fs",
+                        self.config.name,
+                        msg_id,
+                        folder,
+                        problem,
+                        pause,
                     )
+                    await self._pause(pause)
+                    fetch_response = await self.client.fetch(msg_id, fetch_items)
+                    problem = self._unusable_answer(fetch_response, expected_uid)
+                if problem is not None:
+                    # The sync never skips a message it could not read: fail the
+                    # run, and the checkpoint stays before this message.
+                    raise RuntimeError(f"IMAP FETCH returned {problem}")
                 if fetch_response.result == "OK":
                     raw_email = self._extract_raw_email(fetch_response.lines)
                     message_uid = self._extract_message_uid(fetch_response.lines)
@@ -558,24 +584,28 @@ class SMTPClient:
                     uids[sequence] = int(uid_match.group(1))
         return sizes, uids
 
-    async def _fetch_again(self, msg_id: str, uid: int | None, fetch_items: str, folder: str):
-        """Ask once more for a message the server answered with OK and no data.
+    @classmethod
+    def _unusable_answer(cls, response, expected_uid: int | None) -> str | None:
+        """Why an OK answer to a message FETCH is not that message, or None.
 
-        That answer says nothing about the message itself: Zoho gave it for
-        messages it served in full moments later. So ask again, by UID when the
-        metadata pass learned it, before failing the run. A second empty answer
-        still fails it: the sync never skips a message it could not read.
+        A non-OK answer is left to the caller, which fails the run as before.
+        An OK answer must carry message data and, when the metadata pass
+        learned the UID at this position, that UID: every server returns the UID
+        it is asked for. Without this, an empty answer worded the way Exchange
+        or Dovecot end a FETCH ("FETCH completed.") passed for the message
+        itself and was indexed in its place.
         """
-        logger.warning(
-            "%s answered FETCH %s in %s with no data; asking once more%s",
-            self.config.name,
-            msg_id,
-            folder,
-            f" by UID {uid}" if uid is not None else "",
-        )
-        if uid is not None:
-            return await self.client.uid("FETCH", str(uid), fetch_items)
-        return await self.client.fetch(msg_id, fetch_items)
+        if response.result != "OK":
+            return None
+        if not cls._payload_lines(response.lines):
+            return "no RFC822 payload"
+        if expected_uid is not None:
+            uid = cls._extract_message_uid(response.lines)
+            if uid is None:
+                return f"no UID where UID {expected_uid} was expected"
+            if uid != expected_uid:
+                return f"UID {uid} where UID {expected_uid} was expected"
+        return None
 
     @staticmethod
     def _format_imap_date(value: datetime) -> str:

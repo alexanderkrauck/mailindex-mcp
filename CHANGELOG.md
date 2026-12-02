@@ -6,18 +6,24 @@ Notable changes. Dates are release dates; the git history is finer grained.
 
 ### Zoho mailboxes synchronise again
 
-- Since 2 December, Zoho's IMAP server (`imappro.zoho.eu`) has answered the
-  sync's request for a whole message together with its size with "OK" and no
-  data at all, for recent messages. It served the same request without the
-  size. The sync never skips a message it could not read, so the first new
-  mail stopped the whole account with "IMAP FETCH returned no RFC822 payload",
-  and nothing newer was indexed.
+- Since 2 December, Zoho's IMAP server (`imappro.zoho.eu`) has answered many
+  requests for a whole recent message with "OK" and no data at all. Asked
+  together with the message's size, it came back empty nearly every time;
+  without the size, often but not always. The sync never skips a message it
+  could not read, so the first new mail stopped the whole account with "IMAP
+  FETCH returned no RFC822 payload", and nothing newer was indexed.
 - The sync no longer asks for the size along with each message: it already
   reads every message's size, and now its UID, in one request per batch of up
   to 200 messages beforehand.
-- When a server still answers a message request with OK and no data, the sync
-  asks once more by the message's UID before failing the run. A second empty
-  answer still fails it, and the folder's checkpoint stays where it was.
+- An answer that carries no message, or not the message asked for, is asked
+  again after 2 and then 5 seconds, by the message's position in the folder (a
+  request by UID would let the server renumber the folder mid-run). A third
+  such answer still fails the run, and the folder's checkpoint stays where it
+  was.
+- An answer counts as the message only if it carries the UID that the size
+  request reported for that position. Before, an empty answer worded the way
+  Exchange or Dovecot end a FETCH ("FETCH completed.") passed for the message
+  itself and was indexed in its place.
 
 ## v0.3.3 — 2026-10-31
 
